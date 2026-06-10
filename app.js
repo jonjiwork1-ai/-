@@ -1,16 +1,26 @@
-/**
- * ==========================================
- * AETHER ART HALL - CORE RESERVATION ENGINE
- * ==========================================
- * 
- * [교육용 안내]
- * 이 스크립트는 싱글 페이지 애플리케이션(SPA) 형태로 동작하는 연극 예매 시스템의 핵심 로직입니다.
- * 외부 데이터베이스(Supabase) 대신 브라우저의 'localStorage'를 활용해 데이터의 영속성을 시뮬레이션합니다.
- * 주요 학습 포인트:
- *   1. State-driven UI: 데이터(상태)를 변경하면 UI가 실시간으로 대응하여 갱신됩니다.
- *   2. Event Delegation: 동적으로 생성된 요소에 효율적으로 이벤트를 바인딩합니다.
- *   3. LocalStorage CRUD: 데이터의 조회, 추가를 로컬 파일처럼 다룹니다.
- */
+import { createClient } from '@supabase/supabase-js';
+
+// Supabase 환경 변수 설정 검사
+const supabaseUrl = import.meta.env.VITE_SUPABASE_URL;
+const supabaseAnonKey = import.meta.env.VITE_SUPABASE_ANON_KEY;
+
+const hasSupabaseCreds = 
+    supabaseUrl && 
+    supabaseUrl !== 'YOUR_SUPABASE_URL' && 
+    supabaseAnonKey && 
+    supabaseAnonKey !== 'YOUR_SUPABASE_ANON_KEY';
+
+let supabase = null;
+if (hasSupabaseCreds) {
+    try {
+        supabase = createClient(supabaseUrl, supabaseAnonKey);
+        console.log('⚡ Supabase Client Initialized Successfully.');
+    } catch (e) {
+        console.error('❌ Failed to initialize Supabase client:', e);
+    }
+} else {
+    console.warn('⚠️ Supabase credentials not found or using placeholder values. Falling back to LocalStorage mode.');
+}
 
 // 1. 애플리케이션 상태 (Global State)
 const state = {
@@ -18,7 +28,8 @@ const state = {
     selectedPerformance: null,   // 선택된 연극 공연 객체
     selectedDate: '',            // 선택된 날짜 (YYYY-MM-DD 형식)
     selectedTime: '',            // 선택된 시간 (HH:MM 형식)
-    selectedSeats: []            // 현재 사용자가 클릭하여 선택한 좌석 번호 목록 (예: ['C-5', 'D-6'])
+    selectedSeats: [],           // 현재 사용자가 클릭하여 선택한 좌석 번호 목록 (예: ['C-5', 'D-6'])
+    bookedTickets: []            // DB(또는 로컬 스토리지)에서 가져온 예약 티켓 목록 (캐시)
 };
 
 // 2. 대학로 대표 연극 모의 데이터 (Mock Data)
@@ -168,6 +179,7 @@ function selectPerformance(play) {
     state.selectedDate = '';
     state.selectedTime = '';
     state.selectedSeats = [];
+    state.bookedTickets = [];
     
     // 다음 섹션 표시 및 초기 렌더링
     DOM.scheduleSection.classList.remove('hidden');
@@ -181,6 +193,41 @@ function selectPerformance(play) {
     DOM.scheduleSection.scrollIntoView({ behavior: 'smooth', block: 'start' });
     
     updateSummary();
+}
+
+// 6-1. Supabase/로컬 스토리지 비동기 티켓 데이터 연동 헬퍼
+async function fetchTicketsForShow(movieId, date) {
+    if (supabase) {
+        try {
+            const { data, error } = await supabase
+                .from('tickets')
+                .select('*')
+                .eq('movie_id', movieId)
+                .eq('date', date);
+            
+            if (error) throw error;
+            
+            return (data || []).map(ticket => ({
+                id: ticket.id,
+                movieId: ticket.movie_id,
+                movieTitle: ticket.movie_title,
+                date: ticket.date,
+                time: ticket.time,
+                seats: ticket.seats,
+                bookedAt: new Date(ticket.booked_at).toLocaleString()
+            }));
+        } catch (e) {
+            console.error('❌ Failed to fetch tickets from Supabase:', e);
+            return getLocalTicketsForShow(movieId, date);
+        }
+    } else {
+        return getLocalTicketsForShow(movieId, date);
+    }
+}
+
+function getLocalTicketsForShow(movieId, date) {
+    const tickets = getAllTickets();
+    return tickets.filter(ticket => ticket.movieId === movieId && ticket.date === date);
 }
 
 // 7. 일정 날짜 렌더링 (오늘 기준 7일 자동 생성)
@@ -209,12 +256,15 @@ function renderDates() {
             <span class="date-day-num">${dateVal}</span>
         `;
         
-        dateCard.addEventListener('click', () => {
+        dateCard.addEventListener('click', async () => {
             state.selectedDate = fullDateStr;
             
             // UI 업데이트
             document.querySelectorAll('.date-card').forEach(c => c.classList.remove('selected'));
             dateCard.classList.add('selected');
+            
+            // 비동기로 예약 데이터 조회
+            state.bookedTickets = await fetchTicketsForShow(state.selectedPerformance.id, state.selectedDate);
             
             // 시간대 렌더링 활성화
             renderTimes();
@@ -405,12 +455,11 @@ function updateSummary() {
     DOM.btnCheckout.disabled = state.selectedSeats.length === 0;
 }
 
-// 12. [Local DB] 특정 상영 시간표에 예약 완료된 좌석 추출 헬퍼
+// 12. 특정 상영 시간표에 예약 완료된 좌석 추출 헬퍼
 function getBookedSeatsForShow(movieId, date, time) {
-    const tickets = getAllTickets();
     const bookedSeats = [];
     
-    tickets.forEach(ticket => {
+    state.bookedTickets.forEach(ticket => {
         if (ticket.movieId === movieId && ticket.date === date && ticket.time === time) {
             bookedSeats.push(...ticket.seats);
         }
@@ -430,7 +479,7 @@ function saveTickets(ticketsArray) {
 }
 
 // 14. 가상 무료 예매 완료 실행 (Checkout)
-function handleCheckout() {
+async function handleCheckout() {
     if (state.selectedSeats.length === 0) return;
 
     // 가상 티켓 데이터 구조 생성 (금액 제외)
@@ -445,10 +494,33 @@ function handleCheckout() {
         bookedAt: new Date().toLocaleString()
     };
 
-    // 로컬 스토리지에 티켓 푸시 (좌석 비활성화 영속성을 유지하기 위해 데이터 저장)
-    const currentTickets = getAllTickets();
-    currentTickets.push(newTicket);
-    saveTickets(currentTickets);
+    // DB 또는 로컬 스토리지에 티켓 저장
+    if (supabase) {
+        try {
+            // DB 컬럼 형식에 맞춤 (snake_case)
+            const { error } = await supabase
+                .from('tickets')
+                .insert([{
+                    id: newTicket.id,
+                    movie_id: newTicket.movieId,
+                    movie_title: newTicket.movieTitle,
+                    date: newTicket.date,
+                    time: newTicket.time,
+                    seats: newTicket.seats
+                }]);
+            
+            if (error) throw error;
+            
+            // 캐시 업데이트
+            state.bookedTickets.push(newTicket);
+        } catch (e) {
+            console.error('❌ Failed to save ticket to Supabase:', e);
+            alert('DB 저장 중 오류가 발생하여 로컬에 임시 저장합니다.');
+            saveToLocalStorage(newTicket);
+        }
+    } else {
+        saveToLocalStorage(newTicket);
+    }
 
     // 성공 메시지 피드백
     alert(`🎉 무료 예매가 성공적으로 완료되었습니다!\n예매번호: ${ticketId}\n선택하신 좌석: ${state.selectedSeats.map(s=>s.replace('-','')).join(', ')}`);
@@ -460,6 +532,14 @@ function handleCheckout() {
     renderSeatLayout();
     updateSummary();
     renderTimes(); // 남은 좌석수 업데이트
+}
+
+// 로컬 스토리지 단일 저장 헬퍼
+function saveToLocalStorage(newTicket) {
+    const currentTickets = getAllTickets();
+    currentTickets.push(newTicket);
+    saveTickets(currentTickets);
+    state.bookedTickets.push(newTicket);
 }
 
 // 15. 이벤트 리스너 통합 등록부
